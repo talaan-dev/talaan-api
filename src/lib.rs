@@ -3,7 +3,9 @@
 //! - `GET /api/v1/history` — every change to one entry: who, when, and the state after
 //! - `GET /api/v1/events`  — the durable change feed (secrets redacted)
 //! - `GET /api/v1/backup`  — the raw log for `talaan backup` and replicas (admin only);
+//!   `wait=<seconds>` long-polls for the next event;
 //!   the `X-Talaan-Head` header carries the newest sequence number
+//! - `POST /api/v1/bind-failures` — replicas report failed logins (cluster-wide lockout)
 //!
 //! Errors are RFC 9457 `application/problem+json`. Authentication: `Bearer <api token>`
 //! or `Basic` with a directory login.
@@ -34,6 +36,7 @@ pub fn router(dir: Dir) -> Router {
         .route("/api/v1/history", get(history))
         .route("/api/v1/events", get(events))
         .route("/api/v1/backup", get(backup))
+        .route("/api/v1/bind-failures", axum::routing::post(bind_failure))
         .with_state(dir)
 }
 
@@ -67,7 +70,7 @@ fn dir_err(e: DirError) -> Response {
             }
             return r;
         }
-        DirError::Referral(_) => StatusCode::SERVICE_UNAVAILABLE,
+        DirError::Referral(_) | DirError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         DirError::Internal(m) => {
             tracing::error!(error = %m, "internal error");
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
@@ -214,11 +217,22 @@ async fn events(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
 async fn backup(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     let after = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(1000);
-    let head = d.store().head().unwrap_or(0);
+    // Long-poll: with `wait=<seconds>`, hold the request until an event after `after` exists.
+    let wait = q
+        .get("wait")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(30);
     let mut r = authed(&d, caller, move |d, who| {
-        Ok(json!(d.export_after(&who, after, limit)?))
+        let events = d.export_after(&who, after, limit)?;
+        if events.is_empty() && wait > 0 {
+            d.wait_for_events(after, std::time::Duration::from_secs(wait))?;
+            return Ok(json!(d.export_after(&who, after, limit)?));
+        }
+        Ok(json!(events))
     })
     .await;
+    let head = d.store().head().unwrap_or(0);
     // Replicas use this to report how far behind they are.
     if r.status().is_success()
         && let Ok(v) = HeaderValue::from_str(&head.to_string())
@@ -226,4 +240,25 @@ async fn backup(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
         r.headers_mut().insert("x-talaan-head", v);
     }
     r
+}
+
+/// `POST /api/v1/bind-failures` `{"dn": "...", "ip": "..."}` — a read replica reports a failed
+/// login, so lockouts apply across the cluster. Admin only.
+async fn bind_failure(State(d): State<Dir>, caller: Caller, body: axum::body::Bytes) -> Response {
+    let v: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return problem(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")),
+    };
+    let Some(dn) = v.get("dn").and_then(Value::as_str).map(str::to_string) else {
+        return problem(StatusCode::BAD_REQUEST, "dn is required");
+    };
+    let ip = v
+        .get("ip")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok());
+    authed(&d, caller, move |d, who| {
+        d.record_remote_bind_failure(&who, &dn, ip)?;
+        Ok(json!({ "recorded": true }))
+    })
+    .await
 }

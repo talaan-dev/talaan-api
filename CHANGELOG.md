@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Added
+- `GET /api/v1/backup?wait=<s>` (up to 30 s) long-polls for new events, for streaming replicas.
+- `POST /api/v1/bind-failures` `{"dn","ip"}` (admin): replicas and cluster followers report failed logins.
+- `DirError::Unavailable` maps to 503.
+
+### Changed
+- Follow talaan-core 0.3.0; rust-version 1.90.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changes
