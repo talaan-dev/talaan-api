@@ -7,7 +7,7 @@ change history. Axum routes for Talaan's own API: time-travel search, per-entry 
 
 ```toml
 [dependencies]
-talaan-api = { git = "https://github.com/talaan-dev/talaan-api", tag = "v0.1.1" }
+talaan-api = { git = "https://github.com/talaan-dev/talaan-api", tag = "v0.2.0" }
 ```
 
 License: Apache-2.0

@@ -2,7 +2,8 @@
 //! - `GET /api/v1/search`  — LDAP-style search, optionally `asOf` a past point (time travel)
 //! - `GET /api/v1/history` — every change to one entry: who, when, and the state after
 //! - `GET /api/v1/events`  — the durable change feed (secrets redacted)
-//! - `GET /api/v1/backup`  — the raw log for `talaan backup` (admin only)
+//! - `GET /api/v1/backup`  — the raw log for `talaan backup` and replicas (admin only);
+//!   the `X-Talaan-Head` header carries the newest sequence number
 //!
 //! Errors are RFC 9457 `application/problem+json`. Authentication: `Bearer <api token>`
 //! or `Basic` with a directory login.
@@ -13,14 +14,16 @@
 use axum::{
     Json, Router,
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
-use talaan_core::{AsOf, DirError, Directory, Entry, Filter, Principal, Scope, domain::filter};
+use talaan_core::{
+    AsOf, Client, DirError, Directory, Entry, Filter, Principal, Scope, domain::filter,
+};
 
 type Dir = Arc<Directory>;
 type Q = Query<HashMap<String, String>>;
@@ -57,6 +60,14 @@ fn dir_err(e: DirError) -> Response {
         DirError::AlreadyExists | DirError::NotAllowedOnNonLeaf => StatusCode::CONFLICT,
         DirError::InsufficientAccess => StatusCode::FORBIDDEN,
         DirError::InvalidCredentials => StatusCode::UNAUTHORIZED,
+        DirError::Throttled { retry_ms, .. } => {
+            let mut r = problem(StatusCode::TOO_MANY_REQUESTS, &e.to_string());
+            if let Ok(v) = HeaderValue::from_str(&retry_ms.div_ceil(1000).to_string()) {
+                r.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+            return r;
+        }
+        DirError::Referral(_) => StatusCode::SERVICE_UNAVAILABLE,
         DirError::Internal(m) => {
             tracing::error!(error = %m, "internal error");
             return problem(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
@@ -69,17 +80,13 @@ fn dir_err(e: DirError) -> Response {
 /// Authenticate, then run `f` off the async threads (Argon2 and storage are blocking).
 async fn authed(
     d: &Dir,
-    h: &HeaderMap,
+    caller: Caller,
     f: impl FnOnce(&Directory, Principal) -> Result<Value, DirError> + Send + 'static,
 ) -> Response {
-    let auth = h
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
     let d = d.clone();
     let r = tokio::task::spawn_blocking(move || {
-        let who = d.authenticate_http(&auth)?;
+        d.throttle(&caller.client)?;
+        let who = d.authenticate_http(&caller.client, &caller.auth)?;
         f(&d, who)
     })
     .await
@@ -87,6 +94,37 @@ async fn authed(
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => dir_err(e),
+    }
+}
+
+/// Who is calling: the `Authorization` header and the client address. The server's
+/// middleware puts `Client` in the request extensions; it is never read from a header.
+#[derive(Clone)]
+pub struct Caller {
+    pub client: Client,
+    pub auth: String,
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Caller {
+            client: parts
+                .extensions
+                .get::<Client>()
+                .copied()
+                .unwrap_or_default(),
+            auth: parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string(),
+        })
     }
 }
 
@@ -100,7 +138,7 @@ pub fn entry_json(e: &Entry) -> Value {
 }
 
 /// `?base=&scope=sub&filter=(uid=*)&attrs=cn,mail&asOf=<seq|RFC3339>`
-async fn search(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
+async fn search(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     let base = q
         .get("base")
         .cloned()
@@ -140,7 +178,7 @@ async fn search(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
         .get("attrs")
         .map(|a| a.split(',').map(str::to_string).collect())
         .unwrap_or_default();
-    authed(&d, &h, move |d, who| {
+    authed(&d, caller, move |d, who| {
         Ok(Value::Array(
             d.search(&who, &base, scope, &f, &attrs, as_of)?
                 .iter()
@@ -152,29 +190,40 @@ async fn search(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
 }
 
 /// `?dn=uid=juan,ou=people,dc=example,dc=org`
-async fn history(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
+async fn history(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     let Some(target) = q.get("dn").cloned() else {
         return problem(StatusCode::BAD_REQUEST, "dn is required");
     };
-    authed(&d, &h, move |d, who| Ok(json!(d.history(&who, &target)?))).await
+    authed(&d, caller, move |d, who| {
+        Ok(json!(d.history(&who, &target)?))
+    })
+    .await
 }
 
 /// `?after=<seq>&limit=100`
-async fn events(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
+async fn events(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     let after = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
-    authed(&d, &h, move |d, who| {
+    authed(&d, caller, move |d, who| {
         Ok(json!(d.events_after(&who, after, limit)?))
     })
     .await
 }
 
 /// `?after=<seq>&limit=1000` — like `events`, but with password hashes, for `talaan backup`.
-async fn backup(State(d): State<Dir>, h: HeaderMap, Query(q): Q) -> Response {
+async fn backup(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     let after = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(1000);
-    authed(&d, &h, move |d, who| {
+    let head = d.store().head().unwrap_or(0);
+    let mut r = authed(&d, caller, move |d, who| {
         Ok(json!(d.export_after(&who, after, limit)?))
     })
-    .await
+    .await;
+    // Replicas use this to report how far behind they are.
+    if r.status().is_success()
+        && let Ok(v) = HeaderValue::from_str(&head.to_string())
+    {
+        r.headers_mut().insert("x-talaan-head", v);
+    }
+    r
 }
