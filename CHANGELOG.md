@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.4.1)
 
 ### Changed
+- talaan-core 0.4.4 from crates.io (was a git tag), like the server.
 - `GET /api/v1/search` follows the server's search limits when they are on (talaan-core 0.4.4 `SearchLimits`; off by
   default in Talaan 0.5.x; not for the admin or `[limits] exempt`): it returns the entries found up to the limit,
   with `X-Talaan-Search-Limit: size` or `time` when the result was cut.
