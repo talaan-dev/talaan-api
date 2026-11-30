@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.4.1)
+
+### Changed
+- `GET /api/v1/search` follows the server's search limits (talaan-core 0.4.4 `SearchLimits`; not for the admin or
+  `[limits] exempt`): it returns the entries found up to the limit, with `X-Talaan-Search-Limit: size` or `time` when
+  the result was cut.
+
 ## [0.4.0] - 2026-11-30
 
 ### Changed

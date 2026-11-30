@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use talaan_core::{
-    AsOf, Client, DirError, Directory, Entry, Filter, Principal, Scope, domain::filter,
+    AsOf, Client, DirError, Directory, Entry, Filter, Principal, Scope, SearchEnd, domain::filter,
 };
 
 type Dir = Arc<Directory>;
@@ -181,15 +181,35 @@ async fn search(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
         .get("attrs")
         .map(|a| a.split(',').map(str::to_string).collect())
         .unwrap_or_default();
-    authed(&d, caller, move |d, who| {
-        Ok(Value::Array(
-            d.search(&who, &base, scope, &f, &attrs, as_of)?
-                .iter()
-                .map(entry_json)
-                .collect(),
-        ))
+    let d = d.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        d.throttle(&caller.client)?;
+        let who = d.authenticate_http(&caller.client, &caller.auth)?;
+        let (found, _, end) =
+            d.search_bounded(&who, &base, scope, &f, &attrs, as_of, false, false)?;
+        Ok::<_, DirError>((Value::Array(found.iter().map(entry_json).collect()), end))
     })
     .await
+    .unwrap_or_else(|e| Err(DirError::Internal(e.to_string())));
+    match r {
+        Ok((v, end)) => with_search_limit(Json(v).into_response(), end),
+        Err(e) => dir_err(e),
+    }
+}
+
+/// A result cut by the server's search limits (not for the admin or `[limits] exempt`): the
+/// entries found, and `X-Talaan-Search-Limit: size` or `time` so a client knows it's partial.
+pub fn with_search_limit(mut r: Response, end: SearchEnd) -> Response {
+    let v = match end {
+        SearchEnd::Complete => return r,
+        SearchEnd::SizeLimit => "size",
+        SearchEnd::TimeLimit => "time",
+    };
+    r.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-talaan-search-limit"),
+        axum::http::HeaderValue::from_static(v),
+    );
+    r
 }
 
 /// `?dn=uid=juan,ou=people,dc=example,dc=org`
@@ -261,4 +281,22 @@ async fn bind_failure(State(d): State<Dir>, caller: Caller, body: axum::body::By
         Ok(json!({ "recorded": true }))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_result_says_so_in_a_header() {
+        let h = |end| {
+            with_search_limit(Json(Value::Array(vec![])).into_response(), end)
+                .headers()
+                .get("x-talaan-search-limit")
+                .map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(h(SearchEnd::Complete), None);
+        assert_eq!(h(SearchEnd::SizeLimit).as_deref(), Some("size"));
+        assert_eq!(h(SearchEnd::TimeLimit).as_deref(), Some("time"));
+    }
 }
