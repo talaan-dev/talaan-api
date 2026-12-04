@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `x-talaan-compacted-before` on every successful page of `/api/v1/backup` and `/api/v1/events`, next to
+  `x-talaan-head`: where compaction cut the history (0: never), so a replica refuses time travel below it as this
+  server does. If the server can't read it, the page is answered with `503` instead (the replica retries), never
+  with a missing or 0 boundary. Error responses carry neither header.
+
+### Changed
+- talaan-core 0.4.18 (was 0.4.4).
+
 ## [0.4.1] - 2026-12-01
 
 ### Changed
