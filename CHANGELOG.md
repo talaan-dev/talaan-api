@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
 ### Added
 - `x-talaan-compacted-before` on every successful page of `/api/v1/backup` and `/api/v1/events`, next to
   `x-talaan-head`: where compaction cut the history (0: never), so a replica refuses time travel below it as this
