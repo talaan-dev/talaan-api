@@ -227,10 +227,12 @@ async fn history(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response 
 async fn events(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     let after = q.get("after").and_then(|v| v.parse().ok()).unwrap_or(0);
     let limit = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
-    authed(&d, caller, move |d, who| {
+    let r = authed(&d, caller, move |d, who| {
         Ok(json!(d.events_after(&who, after, limit)?))
     })
-    .await
+    .await;
+    let s = d.store();
+    with_log_headers(r, s.head().unwrap_or(0), s.compacted_before().unwrap_or(0))
 }
 
 /// `?after=<seq>&limit=1000` — like `events`, but with password hashes, for `talaan backup`.
@@ -243,7 +245,7 @@ async fn backup(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0)
         .min(30);
-    let mut r = authed(&d, caller, move |d, who| {
+    let r = authed(&d, caller, move |d, who| {
         let events = d.export_after(&who, after, limit)?;
         if events.is_empty() && wait > 0 {
             d.wait_for_events(after, std::time::Duration::from_secs(wait))?;
@@ -252,12 +254,23 @@ async fn backup(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
         Ok(json!(events))
     })
     .await;
-    let head = d.store().head().unwrap_or(0);
-    // Replicas use this to report how far behind they are.
-    if r.status().is_success()
-        && let Ok(v) = HeaderValue::from_str(&head.to_string())
-    {
-        r.headers_mut().insert("x-talaan-head", v);
+    let s = d.store();
+    with_log_headers(r, s.head().unwrap_or(0), s.compacted_before().unwrap_or(0))
+}
+
+/// On a successful page of the log: `x-talaan-head`, so a replica can report how far behind it
+/// is, and `x-talaan-compacted-before`, where compaction cut the history (0: never), so it
+/// refuses time travel below that point as this server does.
+fn with_log_headers(mut r: Response, head: u64, compacted_before: u64) -> Response {
+    if r.status().is_success() {
+        for (name, v) in [
+            ("x-talaan-head", head),
+            ("x-talaan-compacted-before", compacted_before),
+        ] {
+            if let Ok(v) = HeaderValue::from_str(&v.to_string()) {
+                r.headers_mut().insert(name, v);
+            }
+        }
     }
     r
 }
@@ -298,5 +311,23 @@ mod tests {
         assert_eq!(h(SearchEnd::Complete), None);
         assert_eq!(h(SearchEnd::SizeLimit).as_deref(), Some("size"));
         assert_eq!(h(SearchEnd::TimeLimit).as_deref(), Some("time"));
+    }
+
+    #[test]
+    fn a_log_page_carries_the_head_and_the_compaction_boundary() {
+        let hs = |r: Response| {
+            ["x-talaan-head", "x-talaan-compacted-before"]
+                .map(|n| r.headers().get(n).map(|v| v.to_str().unwrap().to_string()))
+        };
+        let ok = with_log_headers(Json(Value::Array(vec![])).into_response(), 42, 7);
+        assert_eq!(hs(ok), [Some("42".into()), Some("7".into())]);
+        let never = with_log_headers(Json(Value::Array(vec![])).into_response(), 3, 0);
+        assert_eq!(hs(never)[1].as_deref(), Some("0"), "0: never compacted");
+        let refused = with_log_headers(StatusCode::FORBIDDEN.into_response(), 42, 7);
+        assert_eq!(
+            hs(refused),
+            [None, None],
+            "only on a page the caller may read"
+        );
     }
 }
