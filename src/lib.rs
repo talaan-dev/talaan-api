@@ -232,7 +232,7 @@ async fn events(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     })
     .await;
     let s = d.store();
-    with_log_headers(r, s.head().unwrap_or(0), s.compacted_before().unwrap_or(0))
+    with_log_headers(r, s.head().unwrap_or(0), s.compacted_before())
 }
 
 /// `?after=<seq>&limit=1000` — like `events`, but with password hashes, for `talaan backup`.
@@ -255,14 +255,23 @@ async fn backup(State(d): State<Dir>, caller: Caller, Query(q): Q) -> Response {
     })
     .await;
     let s = d.store();
-    with_log_headers(r, s.head().unwrap_or(0), s.compacted_before().unwrap_or(0))
+    with_log_headers(r, s.head().unwrap_or(0), s.compacted_before())
 }
 
 /// On a successful page of the log: `x-talaan-head`, so a replica can report how far behind it
 /// is, and `x-talaan-compacted-before`, where compaction cut the history (0: never), so it
-/// refuses time travel below that point as this server does.
-fn with_log_headers(mut r: Response, head: u64, compacted_before: u64) -> Response {
+/// refuses time travel below that point as this server does. If that can't be read, 503 rather
+/// than a page without it: a replica would take a missing boundary for "never compacted" and
+/// answer time travel this server refuses; it retries the same page instead.
+fn with_log_headers(
+    mut r: Response,
+    head: u64,
+    compacted_before: Result<u64, talaan_core::application::ports::StoreError>,
+) -> Response {
     if r.status().is_success() {
+        let Ok(compacted_before) = compacted_before else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         for (name, v) in [
             ("x-talaan-head", head),
             ("x-talaan-compacted-before", compacted_before),
@@ -315,19 +324,25 @@ mod tests {
 
     #[test]
     fn a_log_page_carries_the_head_and_the_compaction_boundary() {
+        use talaan_core::application::ports::StoreError;
         let hs = |r: Response| {
             ["x-talaan-head", "x-talaan-compacted-before"]
                 .map(|n| r.headers().get(n).map(|v| v.to_str().unwrap().to_string()))
         };
-        let ok = with_log_headers(Json(Value::Array(vec![])).into_response(), 42, 7);
+        let page = || Json(Value::Array(vec![])).into_response();
+        let ok = with_log_headers(page(), 42, Ok(7));
         assert_eq!(hs(ok), [Some("42".into()), Some("7".into())]);
-        let never = with_log_headers(Json(Value::Array(vec![])).into_response(), 3, 0);
+        let never = with_log_headers(page(), 3, Ok(0));
         assert_eq!(hs(never)[1].as_deref(), Some("0"), "0: never compacted");
-        let refused = with_log_headers(StatusCode::FORBIDDEN.into_response(), 42, 7);
+        let refused = with_log_headers(StatusCode::FORBIDDEN.into_response(), 42, Ok(7));
         assert_eq!(
             hs(refused),
             [None, None],
             "only on a page the caller may read"
         );
+        // The boundary can't be read: no page at all (503, retried), never one that says 0.
+        let unknown = with_log_headers(page(), 42, Err(StoreError("disk".into())));
+        assert_eq!(unknown.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(hs(unknown)[1], None);
     }
 }
