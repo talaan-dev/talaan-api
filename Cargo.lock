@@ -576,9 +576,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.18"
+version = "0.4.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a9aa1c21b871a58c7b5eb68ca211f55b2e555bf1fd45316bbb85562eb60c5ec"
+checksum = "6a5cc0e29bd1b10682c37398d59c71d54d78b27526574f58271270e20bc2ea9f"
 dependencies = [
  "argon2",
  "base64",
